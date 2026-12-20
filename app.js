@@ -1,4 +1,4 @@
-import { createPlantPhotoUploader } from './vendor/photo-uploader.js?v=20260904-2';
+import { createPlantPhotoUploader } from './vendor/photo-uploader.js?v=camera-1';
 import { comparePlantOrder } from './plant-sort.js';
 import { effectiveCheckIntervalDays } from './moisture-schedule.js';
 import { moistureVerdict } from './moisture-verdict.js';
