@@ -2,15 +2,28 @@ import Uppy from '@uppy/core';
 import Compressor from '@uppy/compressor';
 import Dashboard from '@uppy/dashboard';
 import ImageEditor from '@uppy/image-editor';
+import Webcam from '@uppy/webcam';
 import XHRUpload from '@uppy/xhr-upload';
 import { photoCaptureInfo } from './photo-metadata.js';
 
 import '@uppy/core/css/style.min.css';
 import '@uppy/dashboard/css/style.min.css';
 import '@uppy/image-editor/css/style.min.css';
+import '@uppy/webcam/css/style.min.css';
 
 const MAX_SOURCE_PHOTO_BYTES = 25 * 1024 * 1024;
 const MAX_PREPARED_PHOTO_BYTES = 900 * 1024;
+
+class PlantPhotoCamera extends Webcam {
+  setPluginState(update) {
+    // Permission can be granted after the camera panel has already closed.
+    if (update?.cameraReady && !this.webcamActive) {
+      void this.stop();
+      return;
+    }
+    super.setPluginState(update);
+  }
+}
 
 export function createPlantPhotoUploader() {
   let context = null;
@@ -51,8 +64,29 @@ export function createPlantPhotoUploader() {
       locale: {
         strings: {
           dashboardWindowTitle: 'Plant photo editor',
+          takePictureBtn: 'Use camera',
         },
       },
+    });
+
+    uppy.use(PlantPhotoCamera, {
+      target: Dashboard,
+      modes: ['picture'],
+      mirror: false,
+      preferredImageMimeType: 'image/jpeg',
+      videoConstraints: { facingMode: 'environment' },
+      locale: {
+        strings: {
+          pluginNameCamera: 'Use camera',
+          noCameraDescription: 'Connect a camera or go back to choose a photo from your device.',
+          allowAccessDescription: 'Allow camera access for this site, or go back to choose a photo from your device.',
+          submitRecordedFile: 'Use photo',
+          discardRecordedFile: 'Retake photo',
+        },
+      },
+    });
+    uppy.on('dashboard:close-panel', (panelId) => {
+      if (panelId === 'Webcam') void uppy.getPlugin('Webcam').stop();
     });
 
     uppy.use(ImageEditor, {
