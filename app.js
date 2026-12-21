@@ -1,4 +1,4 @@
-import { createPlantPhotoUploader } from './vendor/photo-uploader.js?v=camera-1';
+import { createPlantPhotoEditor, uploadPlantPhoto } from './vendor/photo-uploader.js?v=native-1';
 import { comparePlantOrder } from './plant-sort.js';
 import { effectiveCheckIntervalDays } from './moisture-schedule.js';
 import { moistureVerdict } from './moisture-verdict.js';
@@ -40,18 +40,14 @@ const state = {
   editDrafts: new Map(),
   pendingDeleteId: null,
   pendingNewPlantId: null,
-  pendingNewPhotoImage: '',
-  pendingNewPhotoCaptureInfo: { capturedOn: '', source: '' },
-  preservePlantDialogOnClose: false,
+  newPhotoDraft: null,
   photoPlantId: null,
-  pendingTimelinePhotoImage: '',
+  timelinePhotoDraft: null,
   pendingExistingPhotoUrl: '',
   pendingExistingPhotoId: '',
-  timelinePhotoSelected: false,
   timelinePreviewObjectUrl: '',
   highlightedPhotoId: '',
   photoDateTouched: false,
-  preservePhotoDialogOnClose: false,
   syncAvailable: false,
   localPreview: ['localhost', '127.0.0.1', '::1'].includes(location.hostname),
 };
@@ -101,6 +97,8 @@ const elements = {
   roomInput: document.querySelector('#new-room'),
   newPhoto: document.querySelector('#new-photo'),
   newPhotoStatus: document.querySelector('#new-photo-status'),
+  newPhotoPreview: document.querySelector('#new-photo-preview'),
+  removeNewPhoto: document.querySelector('#remove-new-photo'),
   deleteDialog: document.querySelector('#delete-dialog'),
   deleteSummary: document.querySelector('#delete-summary'),
   cancelDelete: document.querySelector('#cancel-delete'),
@@ -192,7 +190,11 @@ async function deleteUploadedPhoto(path) {
   }
 }
 
-const photoUploader = createPlantPhotoUploader();
+const photoEditor = createPlantPhotoEditor(document.querySelector('#photo-editor'));
+
+function setPhotoSourceDisabled(picker, disabled) {
+  for (const control of picker.querySelectorAll('button, input')) control.disabled = disabled;
+}
 
 function appendDetail(list, label, value) {
   if (!value || (Array.isArray(value) && !value.length)) return;
@@ -646,10 +648,11 @@ function showTimelinePreview(url, title, detail, { objectUrl = false } = {}) {
 }
 
 function hasUnsavedTimelinePhoto() {
-  return Boolean(state.pendingTimelinePhotoImage || state.pendingExistingPhotoUrl || state.timelinePhotoSelected);
+  return Boolean(state.timelinePhotoDraft || state.pendingExistingPhotoUrl);
 }
 
 function requestPhotoDialogClose() {
+  if (elements.saveTimelinePhoto.disabled) return;
   if (hasUnsavedTimelinePhoto()
     && !window.confirm('This photo has not been saved to the library. Close and discard it?')) return;
   elements.photoDialog.close();
@@ -761,73 +764,46 @@ function renderPhotoTimeline() {
   elements.photoList.hidden = entries.length === 0;
 }
 
-function timelinePhotoStatus(filename, captureInfo = {}) {
-  if (!filename) return state.pendingTimelinePhotoImage ? 'Upload complete — now save it to the photo library.' : '';
-  if (captureInfo.source === 'exif') return `${filename} selected. Its camera date has been filled in. Complete the upload, then save it to the library.`;
-  if (captureInfo.source === 'file') return `${filename} selected. Check the suggested date, complete the upload, then save it to the library.`;
-  return `${filename} selected. Complete the upload, then save it to the library.`;
-}
-
-function prepareTimelinePhotoUploader(specimen) {
-  photoUploader.setContext({
-    key: `timeline:${specimen.id}`,
-    plantId: specimen.id,
-    onEditorOpen() {
-      state.preservePhotoDialogOnClose = true;
-      elements.photoDialog.close();
-    },
-    onEditorClose() {
-      if (!elements.photoDialog.open) elements.photoDialog.showModal();
-    },
-    onSelected(filename, captureInfo = {}, file = null) {
-      state.timelinePhotoSelected = Boolean(filename);
-      if (!filename) clearTimelinePreview();
-      else if (file?.data && !state.pendingTimelinePhotoImage) {
-        const previewUrl = URL.createObjectURL(file.data);
-        showTimelinePreview(previewUrl, 'Selected for editing', 'This is not uploaded or saved to the library yet.', { objectUrl: true });
+photoEditor.connect(elements.timelinePhoto, () => {
+  const specimen = currentPhotoPlant();
+  if (!specimen || elements.saveTimelinePhoto.disabled || state.pendingExistingPhotoUrl) return null;
+  return {
+    plantName: plantView(specimen).commonName,
+    onUse(draft) {
+      const previous = state.timelinePhotoDraft;
+      state.timelinePhotoDraft = draft;
+      if (previous?.url) deleteUploadedPhoto(previous.url);
+      const { capturedOn, source } = draft.captureInfo;
+      if (!state.photoDateTouched) {
+        elements.photoCapturedOn.value = capturedOn || localDateKey();
+        elements.photoUseMain.checked = suggestMainPhoto(specimen, elements.photoCapturedOn.value, localDateKey());
       }
-      if (captureInfo.capturedOn && !state.photoDateTouched) {
-        elements.photoCapturedOn.value = captureInfo.capturedOn;
-        elements.photoUseMain.checked = suggestMainPhoto(specimen, captureInfo.capturedOn, localDateKey());
-      }
-      elements.timelinePhotoStatus.textContent = timelinePhotoStatus(filename, captureInfo);
+      elements.timelinePhotoStatus.textContent = source === 'exif'
+        ? 'Photo date suggested from the camera metadata.'
+        : '';
+      showTimelinePreview(URL.createObjectURL(draft.blob), 'Ready to save', 'Check the date and save it to the photo library.', { objectUrl: true });
+      setPhotoStatus('');
     },
-    onUploaded(uploadedImage, _file, captureInfo = {}) {
-      const previousImage = state.pendingTimelinePhotoImage;
-      state.pendingTimelinePhotoImage = uploadedImage;
-      state.timelinePhotoSelected = false;
-      if (captureInfo.capturedOn && !state.photoDateTouched) {
-        elements.photoCapturedOn.value = captureInfo.capturedOn;
-        elements.photoUseMain.checked = suggestMainPhoto(specimen, captureInfo.capturedOn, localDateKey());
-      }
-      photoUploader.prepareForNextFile();
-      showTimelinePreview(uploadedImage, 'Upload complete', 'Not in the photo library yet. Check the date, then choose “Save to photo library”.');
-      elements.timelinePhotoStatus.textContent = 'Upload complete — one final save is needed below.';
-      if (previousImage && previousImage !== uploadedImage) deleteUploadedPhoto(previousImage);
+    onError(message) {
+      setPhotoStatus(message, 'error');
     },
-    onError(error) {
-      elements.timelinePhotoStatus.textContent = error.message;
-      setPhotoStatus(error.message, 'error');
-    },
-  });
-}
+  };
+});
 
 function resetTimelinePhotoDraft({ removeUpload = false } = {}) {
-  const orphanedImage = state.pendingTimelinePhotoImage;
-  state.pendingTimelinePhotoImage = '';
+  const orphanedImage = state.timelinePhotoDraft?.url;
+  state.timelinePhotoDraft = null;
   state.pendingExistingPhotoUrl = '';
   state.pendingExistingPhotoId = '';
-  state.timelinePhotoSelected = false;
   state.photoDateTouched = false;
   elements.photoForm.reset();
   elements.photoCapturedOn.value = localDateKey();
   elements.timelinePhoto.hidden = false;
   elements.photoUseMain.disabled = false;
-  elements.saveTimelinePhoto.textContent = 'Save to photo library';
+  elements.saveTimelinePhoto.textContent = 'Save photo';
   elements.timelinePhotoStatus.textContent = '';
   setPhotoStatus('');
   clearTimelinePreview();
-  photoUploader.reset();
   if (removeUpload && orphanedImage) deleteUploadedPhoto(orphanedImage);
 }
 
@@ -856,7 +832,6 @@ function openPhotoTimeline(specimen) {
   resetTimelinePhotoDraft();
   elements.photoCapturedOn.value = localDateKey();
   elements.photoUseMain.checked = suggestMainPhoto(specimen, elements.photoCapturedOn.value, localDateKey());
-  prepareTimelinePhotoUploader(specimen);
   renderPhotoTimeline();
   elements.photoDialog.showModal();
 }
@@ -1020,7 +995,6 @@ function discardPlantEditDrafts() {
     if (draft.pendingUploadedImage) deleteUploadedPhoto(draft.pendingUploadedImage);
   }
   state.editDrafts.clear();
-  photoUploader.reset();
 }
 
 function makePlantEditor(specimen) {
@@ -1463,47 +1437,36 @@ function uniquePlantId(name) {
   return `${slug}-${suffix}`;
 }
 
-function discardPendingNewPhoto() {
-  const orphanedImage = state.pendingNewPhotoImage;
-  state.pendingNewPlantId = null;
-  state.pendingNewPhotoImage = '';
-  state.pendingNewPhotoCaptureInfo = { capturedOn: '', source: '' };
+function clearNewPhotoDraft({ removeUpload = true } = {}) {
+  const previous = state.newPhotoDraft;
+  state.newPhotoDraft = null;
+  if (elements.newPhotoPreview.src) URL.revokeObjectURL(elements.newPhotoPreview.src);
+  elements.newPhotoPreview.removeAttribute('src');
+  elements.newPhotoPreview.hidden = true;
+  elements.removeNewPhoto.hidden = true;
   elements.newPhotoStatus.textContent = '';
-  photoUploader.reset();
-  if (orphanedImage) deleteUploadedPhoto(orphanedImage);
+  if (removeUpload && previous?.url) deleteUploadedPhoto(previous.url);
 }
 
-function startNewPlantPhoto() {
-  discardPendingNewPhoto();
-  state.pendingNewPlantId = uniquePlantId('plant');
-  photoUploader.setContext({
-    key: `new:${state.pendingNewPlantId}`,
-    plantId: state.pendingNewPlantId,
-    onEditorOpen() {
-      state.preservePlantDialogOnClose = true;
-      elements.dialog.close();
+photoEditor.connect(elements.newPhoto, () => {
+  if (!state.pendingNewPlantId || elements.cancelDialog.disabled) return null;
+  const plantName = elements.nameInput.value.trim() || state.profileMap.get(elements.profileInput.value)?.commonName;
+  return {
+    plantName,
+    onUse(draft) {
+      clearNewPhotoDraft();
+      state.newPhotoDraft = draft;
+      elements.newPhotoPreview.src = URL.createObjectURL(draft.blob);
+      elements.newPhotoPreview.hidden = false;
+      elements.removeNewPhoto.hidden = false;
+      elements.newPhotoStatus.textContent = 'Photo ready to save with the plant.';
     },
-    onEditorClose() {
-      if (!elements.dialog.open) elements.dialog.showModal();
+    onError(message) {
+      elements.newPhotoStatus.textContent = message;
     },
-    onSelected(filename, captureInfo = {}) {
-      state.pendingNewPhotoCaptureInfo = captureInfo;
-      elements.newPhotoStatus.textContent = filename ? `${filename} selected. Crop it, then choose Upload or add the plant.` : '';
-    },
-    onUploaded(uploadedImage, _file, captureInfo = {}) {
-      const previousImage = state.pendingNewPhotoImage;
-      state.pendingNewPhotoImage = uploadedImage;
-      state.pendingNewPhotoCaptureInfo = captureInfo;
-      photoUploader.prepareForNextFile();
-      elements.newPhotoStatus.textContent = 'Photo uploaded and ready to use.';
-      if (previousImage && previousImage !== uploadedImage) deleteUploadedPhoto(previousImage);
-    },
-    onError(error) {
-      elements.newPhotoStatus.textContent = error.message;
-      setInventoryStatus(error.message, 'error');
-    },
-  });
-}
+  };
+});
+elements.removeNewPhoto.addEventListener('click', () => clearNewPhotoDraft());
 
 elements.search.addEventListener('input', (event) => { state.query = event.target.value; render(); });
 elements.room.addEventListener('change', (event) => { state.room = event.target.value; render(); });
@@ -1523,7 +1486,7 @@ elements.manage.addEventListener('click', () => {
   render();
 });
 window.addEventListener('beforeunload', (event) => {
-  if (!hasUnsavedPlantEdits() && !hasUnsavedTimelinePhoto()) return;
+  if (!hasUnsavedPlantEdits() && !hasUnsavedTimelinePhoto() && !state.newPhotoDraft) return;
   event.preventDefault();
   event.returnValue = '';
 });
@@ -1574,7 +1537,8 @@ elements.catalogueSearch.addEventListener('input', renderCatalogue);
 elements.catalogueCategory.addEventListener('change', renderCatalogue);
 elements.add.addEventListener('click', () => {
   elements.form.reset();
-  startNewPlantPhoto();
+  clearNewPhotoDraft();
+  state.pendingNewPlantId = uniquePlantId('plant');
   elements.profileSearch.value = '';
   populateProfileOptions();
   elements.roomInput.value = state.room !== 'all' ? state.room : Object.keys(state.rooms)[0] || '';
@@ -1582,13 +1546,13 @@ elements.add.addEventListener('click', () => {
   elements.profileSearch.focus();
 });
 elements.cancelDialog.addEventListener('click', () => elements.dialog.close());
+elements.dialog.addEventListener('cancel', (event) => {
+  if (elements.cancelDialog.disabled) event.preventDefault();
+});
 elements.dialog.addEventListener('close', () => {
-  if (state.preservePlantDialogOnClose) {
-    state.preservePlantDialogOnClose = false;
-    return;
-  }
   elements.form.reset();
-  discardPendingNewPhoto();
+  state.pendingNewPlantId = null;
+  clearNewPhotoDraft();
 });
 elements.cancelDelete.addEventListener('click', () => elements.deleteDialog.close());
 elements.deleteDialog.addEventListener('close', () => { state.pendingDeleteId = null; });
@@ -1624,7 +1588,6 @@ elements.profileInput.addEventListener('change', () => {
   const profile = state.profileMap.get(elements.profileInput.value);
   if (profile && !elements.nameInput.value.trim()) elements.nameInput.value = profile.commonName;
 });
-elements.newPhoto.addEventListener('click', () => photoUploader.open());
 elements.moistureValue.addEventListener('input', () => {
   elements.moistureOutput.value = elements.moistureValue.value;
   updateMoistureVerdictPreview(currentJournalPlant());
@@ -1640,20 +1603,15 @@ elements.photoDialog.addEventListener('cancel', (event) => {
   requestPhotoDialogClose();
 });
 elements.photoDialog.addEventListener('close', () => {
-  if (state.preservePhotoDialogOnClose) {
-    state.preservePhotoDialogOnClose = false;
-    return;
-  }
   state.photoPlantId = null;
   resetTimelinePhotoDraft({ removeUpload: true });
 });
-elements.timelinePhoto.addEventListener('click', () => photoUploader.open());
 elements.photoCapturedOn.addEventListener('input', () => { state.photoDateTouched = true; });
 elements.photoForm.addEventListener('submit', async (event) => {
   event.preventDefault();
   const specimen = currentPhotoPlant();
   const capturedOn = elements.photoCapturedOn.value;
-  if (!specimen || !capturedOn) return;
+  if (!specimen || !capturedOn || elements.saveTimelinePhoto.disabled) return;
   const editingExistingEntry = Boolean(state.pendingExistingPhotoId);
   if (!editingExistingEntry && (specimen.photos || []).length >= 100) {
     setPhotoStatus('This specimen has reached its 100-photo limit.', 'error');
@@ -1661,7 +1619,8 @@ elements.photoForm.addEventListener('submit', async (event) => {
   }
   const submit = elements.photoForm.querySelector('button[type="submit"]');
   submit.disabled = true;
-  elements.timelinePhoto.disabled = true;
+  setPhotoSourceDisabled(elements.timelinePhoto, true);
+  elements.closePhotos.disabled = true;
   setPhotoStatus('Saving to the photo library…');
   let uploadedImage = '';
   const previous = {
@@ -1671,8 +1630,8 @@ elements.photoForm.addEventListener('submit', async (event) => {
   };
   const datingExistingPhoto = Boolean(state.pendingExistingPhotoUrl);
   try {
-    uploadedImage = state.pendingExistingPhotoUrl || await photoUploader.uploadCurrent() || state.pendingTimelinePhotoImage;
-    if (!uploadedImage) throw new Error('Choose and upload a photo before saving it to the library.');
+    uploadedImage = state.pendingExistingPhotoUrl || await uploadPlantPhoto(state.timelinePhotoDraft, specimen.id);
+    if (!uploadedImage) throw new Error('Choose a photo before saving it to the library.');
     const note = elements.photoNote.value.trim();
     const now = new Date().toISOString();
     const savedPhoto = {
@@ -1705,11 +1664,8 @@ elements.photoForm.addEventListener('submit', async (event) => {
       }
     }
     await persistInventory('Photo history updated.');
-    state.pendingTimelinePhotoImage = '';
-    state.timelinePhotoSelected = false;
     resetTimelinePhotoDraft();
     const refreshedSpecimen = currentPhotoPlant();
-    prepareTimelinePhotoUploader(refreshedSpecimen);
     elements.photoUseMain.checked = suggestMainPhoto(refreshedSpecimen, localDateKey(), localDateKey());
     state.highlightedPhotoId = savedPhoto.id;
     renderPhotoTimeline();
@@ -1723,7 +1679,8 @@ elements.photoForm.addEventListener('submit', async (event) => {
     setInventoryStatus(error.message, 'error');
   } finally {
     submit.disabled = false;
-    elements.timelinePhoto.disabled = false;
+    setPhotoSourceDisabled(elements.timelinePhoto, false);
+    elements.closePhotos.disabled = false;
   }
 });
 elements.moistureForm.addEventListener('submit', async (event) => {
@@ -1787,6 +1744,7 @@ elements.cancelNoteEdit.addEventListener('click', () => {
 elements.noteType.addEventListener('change', updateRecoveryFormLabels);
 elements.form.addEventListener('submit', async (event) => {
   event.preventDefault();
+  if (elements.cancelDialog.disabled) return;
   const form = new FormData(elements.form);
   const profileId = form.get('profileId') || null;
   const profile = state.profileMap.get(profileId);
@@ -1811,17 +1769,18 @@ elements.form.addEventListener('submit', async (event) => {
   let uploadedImage = '';
   submit.disabled = true;
   elements.cancelDialog.disabled = true;
-  elements.newPhoto.disabled = true;
+  setPhotoSourceDisabled(elements.newPhoto, true);
+  elements.removeNewPhoto.disabled = true;
   elements.newPhotoStatus.textContent = 'Preparing the plant and its photo…';
   try {
-    uploadedImage = await photoUploader.uploadCurrent() || state.pendingNewPhotoImage;
+    uploadedImage = await uploadPlantPhoto(state.newPhotoDraft, specimen.id);
     if (uploadedImage) {
       specimen.image = uploadedImage;
       specimen.imageAlt = `${name} houseplant`;
       specimen.photos = [{
         id: activityId('photo'),
         url: uploadedImage,
-        capturedOn: state.pendingNewPhotoCaptureInfo.capturedOn || localDateKey(),
+        capturedOn: state.newPhotoDraft.captureInfo.capturedOn || localDateKey(),
         addedAt: new Date().toISOString(),
         note: '',
       }];
@@ -1829,8 +1788,7 @@ elements.form.addEventListener('submit', async (event) => {
     state.inventory.plants.push(specimen);
     render();
     await persistInventory(`${name} added.`);
-    state.pendingNewPhotoImage = '';
-    photoUploader.reset();
+    clearNewPhotoDraft({ removeUpload: false });
     elements.dialog.close();
   } catch (error) {
     state.inventory.plants = state.inventory.plants.filter((plant) => plant !== specimen);
@@ -1840,7 +1798,8 @@ elements.form.addEventListener('submit', async (event) => {
   } finally {
     submit.disabled = false;
     elements.cancelDialog.disabled = false;
-    elements.newPhoto.disabled = false;
+    setPhotoSourceDisabled(elements.newPhoto, false);
+    elements.removeNewPhoto.disabled = false;
   }
 });
 function updateSeasonButtons() {

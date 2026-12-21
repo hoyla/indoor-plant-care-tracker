@@ -7,8 +7,8 @@
   <meta name="description" content="Track individual indoor plants, care notes, future actions and photo history.">
   <title>Indoor Plant Care Tracker</title>
   <link rel="manifest" href="manifest.webmanifest">
-  <link rel="stylesheet" href="vendor/photo-uploader.css?v=camera-1">
-  <link rel="stylesheet" href="styles.css">
+  <link rel="stylesheet" href="vendor/photo-uploader.css?v=native-1">
+  <link rel="stylesheet" href="styles.css?v=native-1">
 </head>
 <body>
   <a class="skip-link" href="#plant-list">Skip to plants</a>
@@ -211,10 +211,13 @@
       </header>
 
       <form id="photo-form" class="photo-form">
-        <div class="photo-form__picker">
-          <button id="timeline-photo" class="button button--secondary" type="button">Choose and edit photo</button>
-          <small id="timeline-photo-status" class="photo-status" role="status" aria-live="polite"></small>
+        <div id="timeline-photo" class="photo-source">
+          <button class="button button--secondary" type="button" data-photo-camera>Use camera</button>
+          <button class="button button--secondary" type="button" data-photo-file>Choose file</button>
+          <input type="file" accept="image/*" hidden>
+          <input type="file" accept="image/*" capture="environment" hidden>
         </div>
+        <small id="timeline-photo-status" class="photo-status" role="status" aria-live="polite"></small>
         <figure id="timeline-photo-preview" class="photo-draft-preview" hidden>
           <img id="timeline-photo-preview-image" alt="Photo waiting to be saved">
           <figcaption>
@@ -236,7 +239,7 @@
           <span>Note <small>(optional)</small></span>
           <textarea id="photo-note" name="note" maxlength="500" rows="2" placeholder="e.g. after repotting or new frond"></textarea>
         </label>
-        <button id="save-timeline-photo" class="button" type="submit">Save to photo library</button>
+        <button id="save-timeline-photo" class="button" type="submit">Save photo</button>
       </form>
 
       <p id="photo-status" class="inventory-status photo-library-status" role="status" aria-live="polite"></p>
@@ -325,8 +328,14 @@
 
       <div class="photo-picker">
         <span class="photo-picker__label">Photo <small>(optional)</small></span>
-        <button id="new-photo" class="button button--secondary photo-picker__button" type="button" aria-describedby="new-photo-help new-photo-status">Choose and edit photo</button>
-        <small id="new-photo-help">Crop, rotate and resize a photo before its private upload.</small>
+        <div id="new-photo" class="photo-source">
+          <button class="button button--secondary" type="button" data-photo-camera>Use camera</button>
+          <button class="button button--secondary" type="button" data-photo-file>Choose file</button>
+          <input type="file" accept="image/*" hidden>
+          <input type="file" accept="image/*" capture="environment" hidden>
+        </div>
+        <img id="new-photo-preview" alt="Photo ready to save" hidden>
+        <button id="remove-new-photo" class="button button--secondary photo-picker__button" type="button" hidden>Remove photo</button>
         <small id="new-photo-status" class="photo-status" role="status" aria-live="polite"></small>
       </div>
 
@@ -337,6 +346,32 @@
         <button class="button" type="submit">Add plant</button>
       </div>
     </form>
+  </dialog>
+
+  <dialog id="photo-editor" class="photo-editor" aria-labelledby="photo-editor-heading">
+    <div class="photo-editor__body">
+      <h2 id="photo-editor-heading">Frame your photo</h2>
+      <div class="photo-editor__camera" hidden>
+        <video muted playsinline aria-label="Camera preview"></video>
+        <button class="button" type="button" disabled>Take photo</button>
+      </div>
+      <div class="photo-editor__frame" tabindex="0" aria-label="Plant card crop. Drag or use the arrow keys to reposition." hidden>
+        <img alt="Photo being cropped">
+        <span class="photo-editor__label" aria-hidden="true"></span>
+      </div>
+      <p class="photo-editor__hint" hidden>Drag the photo to adjust the framing.</p>
+      <div class="photo-editor__tools" role="group" aria-label="Crop controls" hidden>
+        <button class="button button--secondary" type="button" data-crop-action="rotate">Rotate</button>
+        <button class="button button--secondary" type="button" data-crop-action="out" aria-label="Zoom out">−</button>
+        <button class="button button--secondary" type="button" data-crop-action="in" aria-label="Zoom in">+</button>
+        <button class="button button--secondary" type="button" data-crop-action="reset">Reset</button>
+      </div>
+      <p class="photo-editor__status" role="status"></p>
+      <div class="dialog-actions">
+        <button class="button button--secondary" type="button" data-cancel-photo>Cancel</button>
+        <button class="button" type="button" data-use-photo hidden>Use photo</button>
+      </div>
+    </div>
   </dialog>
 
   <dialog id="delete-dialog" class="plant-dialog confirmation-dialog" aria-labelledby="delete-heading" aria-describedby="delete-summary delete-note">

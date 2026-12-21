@@ -1,206 +1,248 @@
-import Uppy from '@uppy/core';
-import Compressor from '@uppy/compressor';
-import Dashboard from '@uppy/dashboard';
-import ImageEditor from '@uppy/image-editor';
-import Webcam from '@uppy/webcam';
-import XHRUpload from '@uppy/xhr-upload';
+import Cropper from 'cropperjs';
+import { isMobile } from 'is-mobile';
 import { photoCaptureInfo } from './photo-metadata.js';
-
-import '@uppy/core/css/style.min.css';
-import '@uppy/dashboard/css/style.min.css';
-import '@uppy/image-editor/css/style.min.css';
-import '@uppy/webcam/css/style.min.css';
+import 'cropperjs/dist/cropper.css';
 
 const MAX_SOURCE_PHOTO_BYTES = 25 * 1024 * 1024;
 const MAX_PREPARED_PHOTO_BYTES = 900 * 1024;
+const NATIVE_CAMERA = isMobile({ tablet: true }) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 
-class PlantPhotoCamera extends Webcam {
-  setPluginState(update) {
-    // Permission can be granted after the camera panel has already closed.
-    if (update?.cameraReady && !this.webcamActive) {
-      void this.stop();
-      return;
-    }
-    super.setPluginState(update);
-  }
+function jpegFromCanvas(canvas, quality) {
+  return new Promise((resolve, reject) => {
+    canvas.toBlob((blob) => {
+      if (blob?.type === 'image/jpeg') resolve(blob);
+      else reject(new Error('This photo could not be converted to JPEG.'));
+    }, 'image/jpeg', quality);
+  });
 }
 
-export function createPlantPhotoUploader() {
-  let context = null;
-  let session = null;
-  let lastUploadedImage = '';
-  let sessionNumber = 0;
+async function preparePhoto(cropper) {
+  const { width, height } = cropper.getData();
+  const units = Math.floor(Math.min(width / 3, height / 4, 300));
+  if (units < 1) throw new Error('The crop is too small. Zoom out and try again.');
+  const canvas = cropper.getCroppedCanvas({ width: units * 3, height: units * 4, fillColor: '#fff', imageSmoothingQuality: 'high' });
+  for (const quality of [0.86, 0.74, 0.6, 0.45]) {
+    const blob = await jpegFromCanvas(canvas, quality);
+    if (blob.size <= MAX_PREPARED_PHOTO_BYTES) return blob;
+  }
+  throw new Error('The photo is too large to save. Try a smaller image.');
+}
 
-  function disposeSession() {
-    if (!session) return;
-    const previous = session;
-    session = null;
-    if (previous.dashboard.isModalOpen()) previous.dashboard.closeModal();
-    previous.uppy.destroy();
+export async function uploadPlantPhoto(draft, plantId) {
+  if (!draft) return '';
+  if (draft.url) return draft.url;
+  const response = await fetch(`/api/photos?plantId=${encodeURIComponent(plantId)}`, {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'image/jpeg', Accept: 'application/json' },
+    body: draft.blob,
+  });
+  const payload = await response.json().catch(() => null);
+  if (!response.ok || !payload?.url?.startsWith('/api/photos/plants/')) {
+    throw new Error(payload?.error || 'The photo could not be uploaded. Please try again.');
+  }
+  draft.url = payload.url;
+  return draft.url;
+}
+
+export function createPlantPhotoEditor(dialog) {
+  const frame = dialog.querySelector('.photo-editor__frame');
+  const image = frame.querySelector('img');
+  const label = frame.querySelector('.photo-editor__label');
+  const camera = dialog.querySelector('.photo-editor__camera');
+  const video = camera.querySelector('video');
+  const take = camera.querySelector('button');
+  const controls = dialog.querySelector('.photo-editor__tools');
+  const hint = dialog.querySelector('.photo-editor__hint');
+  const use = dialog.querySelector('[data-use-photo]');
+  const status = dialog.querySelector('[role="status"]');
+  let session;
+  let cropper;
+  let stream;
+  let imageUrl;
+
+  function stopCamera() {
+    stream?.getTracks().forEach((track) => track.stop());
+    stream = null;
+    video.srcObject = null;
+    take.disabled = true;
+    camera.hidden = true;
   }
 
-  function createSession() {
-    disposeSession();
-    const sessionContext = context;
-    const uppy = new Uppy({
-      id: `plant-photo-uploader-${++sessionNumber}`,
-      autoProceed: false,
-      allowMultipleUploadBatches: false,
-      restrictions: {
-        maxNumberOfFiles: 1,
-        maxFileSize: MAX_SOURCE_PHOTO_BYTES,
-        allowedFileTypes: ['image/*'],
-      },
-    });
+  function close() {
+    session = null;
+    stopCamera();
+    cropper?.destroy();
+    cropper = null;
+    image.removeAttribute('src');
+    if (imageUrl) URL.revokeObjectURL(imageUrl);
+    imageUrl = null;
+    dialog.close();
+  }
 
-    uppy.use(Dashboard, {
-      inline: false,
-      target: 'body',
-      autoOpen: 'imageEditor',
-      closeModalOnClickOutside: false,
-      proudlyDisplayPoweredByUppy: false,
-      showProgressDetails: true,
-      note: 'One image, up to 25 MB. Crop it as a portrait, rotate or zoom; the saved copy is compressed automatically.',
-      locale: {
-        strings: {
-          dashboardWindowTitle: 'Plant photo editor',
-          takePictureBtn: 'Use camera',
-        },
-      },
-    });
+  function open(options) {
+    session = options;
+    label.textContent = options.plantName || 'Plant name';
+    frame.hidden = true;
+    controls.hidden = true;
+    hint.hidden = true;
+    use.hidden = true;
+    use.disabled = true;
+    status.textContent = '';
+    dialog.showModal();
+  }
 
-    uppy.use(PlantPhotoCamera, {
-      target: Dashboard,
-      modes: ['picture'],
-      mirror: false,
-      preferredImageMimeType: 'image/jpeg',
-      videoConstraints: { facingMode: 'environment' },
-      locale: {
-        strings: {
-          pluginNameCamera: 'Use camera',
-          noCameraDescription: 'Connect a camera or go back to choose a photo from your device.',
-          allowAccessDescription: 'Allow camera access for this site, or go back to choose a photo from your device.',
-          submitRecordedFile: 'Use photo',
-          discardRecordedFile: 'Retake photo',
-        },
-      },
-    });
-    uppy.on('dashboard:close-panel', (panelId) => {
-      if (panelId === 'Webcam') void uppy.getPlugin('Webcam').stop();
-    });
-
-    uppy.use(ImageEditor, {
-      quality: 0.84,
-      cropperOptions: {
+  async function showCrop(file, current) {
+    stopCamera();
+    status.textContent = 'Opening photo…';
+    imageUrl = URL.createObjectURL(file);
+    image.src = imageUrl;
+    try {
+      await image.decode();
+      if (session !== current) return;
+      frame.hidden = false;
+      controls.hidden = false;
+      hint.hidden = false;
+      use.hidden = false;
+      const captureInfo = photoCaptureInfo(file);
+      cropper = new Cropper(image, {
         aspectRatio: 3 / 4,
-        viewMode: 1,
+        viewMode: 3,
+        dragMode: 'move',
         autoCropArea: 1,
         background: false,
-        responsive: true,
-        croppedCanvasOptions: {
-          maxWidth: 1200,
-          maxHeight: 1600,
-          fillColor: '#ffffff',
-          imageSmoothingEnabled: true,
-          imageSmoothingQuality: 'high',
+        guides: false,
+        center: false,
+        highlight: false,
+        cropBoxMovable: false,
+        cropBoxResizable: false,
+        toggleDragModeOnDblclick: false,
+        minContainerWidth: 0,
+        minContainerHeight: 0,
+        ready() {
+          if (session !== current) return;
+          current.captureInfo = captureInfo;
+          status.textContent = '';
+          use.disabled = false;
+          frame.focus();
         },
-      },
-    });
-
-    uppy.use(Compressor, {
-      quality: 0.72,
-      maxWidth: 900,
-      maxHeight: 1200,
-      mimeType: 'image/jpeg',
-    });
-
-    uppy.use(XHRUpload, {
-      endpoint: () => `/api/photos?plantId=${encodeURIComponent(sessionContext.plantId)}`,
-      method: 'POST',
-      formData: false,
-      withCredentials: false,
-      headers: { 'Content-Type': 'image/jpeg', Accept: 'application/json' },
-      onBeforeRequest: (_xhr, _retryCount, files) => {
-        const preparedPhoto = files[0]?.data;
-        if (preparedPhoto?.size > MAX_PREPARED_PHOTO_BYTES) {
-          throw new Error('The prepared photo is still too large. Crop it more tightly and try again.');
-        }
-      },
-      getResponseData: (xhr) => {
-        const payload = JSON.parse(xhr.responseText || '{}');
-        if (!payload.url) throw new Error('The photo uploaded, but its private address was not returned.');
-        return payload;
-      },
-    });
-
-    const current = { uppy, dashboard: uppy.getPlugin('Dashboard'), uploadedImage: '', captureInfo: { capturedOn: '', source: '' } };
-    session = current;
-
-    uppy.on('file-added', async (file) => {
+      });
+    } catch {
       if (session !== current) return;
-      current.uploadedImage = '';
-      current.captureInfo = { capturedOn: '', source: '' };
-      sessionContext.onSelected?.(file.name, current.captureInfo, file);
-      current.captureInfo = await photoCaptureInfo(file.data);
-      if (session === current) sessionContext.onSelected?.(file.name, current.captureInfo, file);
-    });
+      close();
+      current.onError('This photo could not be opened. Try a JPEG, PNG or WebP image.');
+    }
+  }
 
-    uppy.on('file-removed', () => {
-      if (session === current && !current.uploadedImage) sessionContext.onSelected?.('');
-    });
-
-    uppy.on('restriction-failed', (_file, error) => sessionContext.onError?.(error));
-    uppy.on('upload-error', (_file, error) => sessionContext.onError?.(error));
-    uppy.on('dashboard:modal-closed', () => {
-      if (session === current) sessionContext.onEditorClose?.();
-    });
-    uppy.on('upload-success', (file, response) => {
-      if (session !== current) return;
-      current.uploadedImage = response?.body?.url || '';
-      if (!current.uploadedImage) {
-        sessionContext.onError?.(new Error('The photo uploaded, but its private address was not returned.'));
+  async function openCamera(options) {
+    const current = { ...options };
+    open(current);
+    status.textContent = 'Allow camera access to take a photo.';
+    try {
+      const cameraStream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } } });
+      if (session !== current) {
+        cameraStream.getTracks().forEach((track) => track.stop());
         return;
       }
-      lastUploadedImage = current.uploadedImage;
-      Promise.resolve(sessionContext.onUploaded?.(current.uploadedImage, file, current.captureInfo)).catch((error) => sessionContext.onError?.(error));
-    });
-
-    return current;
-  }
-
-  function setContext(nextContext) {
-    if (!nextContext?.key || !nextContext?.plantId) throw new Error('Photo uploader context is incomplete.');
-    if (context?.key !== nextContext.key) {
-      disposeSession();
-      lastUploadedImage = '';
+      stream = cameraStream;
+      camera.hidden = false;
+      video.srcObject = stream;
+      await video.play();
+      if (session !== current) return;
+      take.disabled = false;
+      status.textContent = '';
+      take.focus();
+    } catch {
+      if (session !== current) return;
+      close();
+      current.onError('Could not open the camera. Check camera permissions or choose a file.');
     }
-    context = nextContext;
   }
 
-  return {
-    setContext,
-    open(nextContext = null) {
-      if (nextContext) setContext(nextContext);
-      if (!context) throw new Error('Choose a plant before opening the photo editor.');
-      const current = createSession();
-      context.onEditorOpen?.();
-      current.dashboard.openModal();
-    },
-    async uploadCurrent() {
-      if (!session?.uppy.getFiles().length) return lastUploadedImage;
-      if (session.uploadedImage) return session.uploadedImage;
-      const current = session;
-      const result = await current.uppy.upload();
-      if (result?.failed?.length) throw result.failed[0].error || new Error('Photo upload failed.');
-      return current.uploadedImage || lastUploadedImage;
-    },
-    prepareForNextFile() {
-      if (session?.dashboard.isModalOpen()) session.dashboard.closeModal();
-    },
-    reset() {
-      disposeSession();
-      context = null;
-      lastUploadedImage = '';
-    },
-  };
+  take.addEventListener('click', async () => {
+    const current = session;
+    take.disabled = true;
+    try {
+      const canvas = document.createElement('canvas');
+      canvas.width = video.videoWidth;
+      canvas.height = video.videoHeight;
+      canvas.getContext('2d').drawImage(video, 0, 0);
+      stopCamera();
+      const blob = await jpegFromCanvas(canvas, 0.95);
+      if (session === current) await showCrop(new File([blob], 'Camera photo.jpg', { type: 'image/jpeg' }), current);
+    } catch {
+      if (session !== current) return;
+      close();
+      current.onError('Could not take a photo. Try again or choose a file.');
+    }
+  });
+
+  controls.addEventListener('click', (event) => {
+    if (!cropper || use.disabled) return;
+    const action = event.target.closest('button')?.dataset.cropAction;
+    if (action === 'rotate') cropper.rotate(90);
+    if (action === 'in') cropper.zoom(0.12);
+    if (action === 'out') cropper.zoom(-0.12);
+    if (action === 'reset') cropper.reset();
+  });
+
+  frame.addEventListener('keydown', (event) => {
+    if (!cropper || use.disabled) return;
+    const direction = { ArrowLeft: [-10, 0], ArrowRight: [10, 0], ArrowUp: [0, -10], ArrowDown: [0, 10] }[event.key];
+    if (!direction) return;
+    event.preventDefault();
+    cropper.move(...direction);
+  });
+
+  use.addEventListener('click', async () => {
+    const current = session;
+    use.disabled = true;
+    status.textContent = 'Preparing photo…';
+    try {
+      const [blob, captureInfo] = await Promise.all([preparePhoto(cropper), current.captureInfo]);
+      if (session !== current) return;
+      close();
+      current.onUse({ blob, captureInfo, url: '' });
+    } catch (error) {
+      if (session !== current) return;
+      status.textContent = error.message;
+      use.disabled = false;
+    }
+  });
+
+  dialog.querySelector('[data-cancel-photo]').addEventListener('click', close);
+  dialog.addEventListener('cancel', (event) => {
+    event.preventDefault();
+    close();
+  });
+
+  function connect(picker, getOptions) {
+    const [fileInput, cameraInput] = picker.querySelectorAll('input[type="file"]');
+    const cameraButton = picker.querySelector('[data-photo-camera]');
+    cameraButton.hidden = !NATIVE_CAMERA && !navigator.mediaDevices?.getUserMedia;
+    picker.querySelector('[data-photo-file]').addEventListener('click', () => fileInput.click());
+    cameraButton.addEventListener('click', () => {
+      if (NATIVE_CAMERA) cameraInput.click();
+      else {
+        const options = getOptions();
+        if (options) openCamera(options);
+      }
+    });
+    for (const input of [fileInput, cameraInput]) {
+      input.addEventListener('change', () => {
+        const file = input.files[0];
+        input.value = '';
+        const options = getOptions();
+        if (!file || !options) return;
+        if (file.size > MAX_SOURCE_PHOTO_BYTES) {
+          options.onError('Choose a photo smaller than 25 MB.');
+          return;
+        }
+        open(options);
+        showCrop(file, options);
+      });
+    }
+  }
+
+  return { connect };
 }
